@@ -5,3 +5,5 @@ lib/
 coverage/
 # Local sandbox ACL diagnostics, written by the harness rather than by this package.
 .acl-recovery/
+# The harness's own project data, which belongs to the machine it runs on.
+.workbuddy/
