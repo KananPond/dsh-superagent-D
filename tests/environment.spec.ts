@@ -32,6 +32,29 @@ describe('worker shims', () => {
     const { stdout } = await exec('gh', ['api', 'user'], { env: { PATH: path }, timeout: 10_000 })
     expect(JSON.parse(stdout)).toEqual({ login: 'agent-bot', config: `${dir}/agent-config`, path: [join(dir, 'venv'), join(dir, 'real'), '/usr/bin', '/bin'].join(':') })
   })
+  it('writes Windows batch shims that strip the shim directory, forward arguments and fail blocked commands', async () => {
+    const deployment = testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: 'C:\\agent tools\\gh.exe' }, feishu: undefined })
+    await writeEnvironment(deployment, ['personal-gh'], { platform: 'win32' })
+    const bin = workerBin(dir)
+    expect(readdirSync(bin).sort()).toEqual(['gh.cmd', 'lark-cli.cmd', 'personal-gh.cmd'])
+    const gh = readFileSync(join(bin, 'gh.cmd'), 'utf8')
+    expect(gh).toContain('\r\n')
+    const lines = gh.split('\r\n')
+    expect(lines[0]).toBe('@echo off')
+    // The marker sits on a `::` comment line, which the ownership check accepts and `cmd` ignores.
+    expect(lines[1]).toContain('Written by dsh-superagent')
+    expect(lines).toContain('set "SELF=%~dp0"')
+    expect(lines).toContain('"C:\\agent tools\\gh.exe" %*')
+    expect(readFileSync(join(bin, 'lark-cli.cmd'), 'utf8')).toContain('lark-cli is unavailable: this installation has no Feishu bot.')
+    expect(readFileSync(join(bin, 'personal-gh.cmd'), 'utf8')).toContain('personal-gh is blocked in this installation; use gh, which acts as agent-bot.')
+    // A second write replaces what it wrote and drops the shims no longer needed.
+    await writeEnvironment(deployment, [], { platform: 'win32' })
+    expect(readdirSync(bin).sort()).toEqual(['gh.cmd', 'lark-cli.cmd'])
+  })
+  it('matches Windows PATH entries regardless of case and trailing separators', () => {
+    expect(withoutDirectory('C:\\A\\worker-bin;C:\\B\\', 'C:\\A\\WORKER-BIN\\', 'win32')).toBe('C:\\B\\')
+    expect(withoutDirectory('/usr/bin:/opt/worker-bin', '/opt/worker-bin', 'linux')).toBe('/usr/bin')
+  })
   it('make `lark-cli` fail without a Feishu bot and each blocked command fail with the agent\'s login', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir, feishu: undefined }), ['personal-gh'])
     const bin = workerBin(dir)
