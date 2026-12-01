@@ -8,6 +8,20 @@ dsh-superagent is a proactive coding agent for one GitHub repository, packaged a
 
 It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
 
+## Desktop bundle port
+
+This copy is being adapted to run as a bundle inside the DeepSeek Harness desktop app, and the port is **not finished**. What it does now:
+
+- It targets DSH **0.2.2-rc.5** (the current `next` release) with cordis 4.1.0 and schemastery 3.19.0, and follows the APIs that release changed: the loopback check of the host Web server, the Executor transcript read from session persistence, and the panel's read-only hint from the form snapshot's `writable`.
+- `stateDir` is optional, because a desktop installation has nowhere to ask for a path. It defaults to `<DSH home>/state/superagent`; the bundle patch, `docs/006-deployment.md` and `examples/profile.cordis.patch.yml` say so.
+- `icon.svg` is published as `dsh-superagent/icon`, the icon the desktop app shows for the bundle.
+
+Known gaps on Windows, none of which affect the panel or the Runtime:
+
+- `scripts/dsh-superagent` drives a service through `sh`, `tmux` and `ps`, so a Windows service is not started by it.
+- The worker command shims in `<stateDir>/worker-bin` are `sh` scripts, so workers that call `gh` or `lark-cli` through them do not work on Windows yet. The Agent presets already choose the PowerShell sandbox there (`cordis.patch.yml`).
+- `pnpm check` is green on Linux. On Windows, 33 tests in 7 files that exercise those two areas, POSIX file modes and directory symlinks fail; the typecheck and the build pass on both.
+
 ## Setup
 
 Setup has many steps, so an agent does it with you. Ask your coding agent:
@@ -32,7 +46,7 @@ Read the numbered documents in order; each builds only on the ones before it.
 
 ## Development
 
-`pnpm check` runs the typecheck, the tests and the build.
+`pnpm check` runs the typecheck, the tests and the build. On Windows, the tests listed under *Desktop bundle port* are expected to fail until this port reaches them.
 
 ## License
 
