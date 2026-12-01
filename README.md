@@ -16,6 +16,8 @@ This copy is being adapted to run as a bundle inside the DeepSeek Harness deskto
 - `stateDir` is optional, because a desktop installation has nowhere to ask for a path. It defaults to `<DSH home>/state/superagent`; the bundle patch, `docs/006-deployment.md` and `examples/profile.cordis.patch.yml` say so.
 - `icon.svg` is published as `dsh-superagent/icon`, the icon the desktop app shows for the bundle.
 
+[docs/009-desktop-plugin-protocol.md](docs/009-desktop-plugin-protocol.md) records the protocol a bundle and its client half must satisfy on Windows, and checks this package against it item by item.
+
 Known gaps on Windows, none of which affect the panel or the Runtime:
 
 - `scripts/dsh-superagent` drives a service through `sh`, `tmux` and `ps`, so a Windows service is not started by it.
@@ -43,6 +45,7 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [006 Deployment](docs/006-deployment.md): manual setup, configuration, upgrades and troubleshooting
 - [007 Architecture](docs/007-architecture.md)
 - [008 Cookbook](docs/008-cookbook.md): adding a Source
+- [009 Desktop plugin protocol](docs/009-desktop-plugin-protocol.md): what a bundle and its client half must declare to load in the Windows desktop app, and where this package stands
 
 ## Development
 
