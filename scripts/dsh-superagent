@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Manage a local dsh-superagent service (one DSH profile, default `superagent`) without affecting other tmux sessions.
+"""Manage a local dsh-superagent service (one DSH profile, default `superagent`) without touching other tmux sessions or consoles.
+
+POSIX hosts run it in tmux; Windows hosts run it in a hidden console of its own. Either way, `stop` asks the service to
+shut down instead of killing it.
 
 `status`, `start`, and `restart` exit 0 while the service runs normally; 1 when it is stopped, duplicated, unreachable, or
 reporting a runtime error, which `restart` may fix; 2 when it runs while a component such as a Source reports an error;
@@ -7,7 +10,6 @@ and 3 when it runs and waits for setup. A restart fixes neither 2 nor 3: they ne
 """
 
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
 
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS = ROOT / '.artifacts'
@@ -37,6 +44,43 @@ def control(profile):
 def stopped(profile):
     """Return whether `profile` was intentionally stopped."""
     return (control(profile) / 'manually-stopped').exists()
+
+
+def locked(profile):
+    """Open and exclusively lock the profile's control file, refused while another control operation holds it."""
+    handle = (control(profile) / 'operation.lock').open('a+b')
+    try:
+        if os.name == 'nt':
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise RuntimeError('Another dsh-superagent control operation is in progress.') from None
+    return handle
+
+
+def interrupt(pid, group=None):
+    """Ask a service to shut down: SIGINT on POSIX, Ctrl+Break to its process group in its own console on Windows.
+
+    The Windows event must come from a process attached to that console. A helper process attaches, so this process keeps its
+    own console and its output; nothing is force-killed when the service does not stop.
+    """
+    if os.name != 'nt':
+        os.kill(pid, signal.SIGINT)
+        return
+    helper = ('import ctypes, sys\n'
+              'kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)\n'
+              'kernel32.FreeConsole()\n'
+              'if not kernel32.AttachConsole(int(sys.argv[1])):\n'
+              '    sys.exit(1)\n'
+              'if not kernel32.GenerateConsoleCtrlEvent(1, int(sys.argv[2])):\n'
+              '    sys.exit(2)\n'
+              'kernel32.FreeConsole()\n')
+    result = subprocess.run([sys.executable, '-c', helper, str(pid), str(group or pid)], capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError('Cannot signal the service: ' + (result.stderr.strip() or 'AttachConsole failed.'))
 
 
 def serves(args, profile):
@@ -63,14 +107,59 @@ def ps(*options, check=False):
             yield int(parts[0]), parts[1], parts[2].split()
 
 
+def service_name(name):
+    """Return whether a process name belongs to the DSH service, with or without the `.exe` Windows reports."""
+    return name.lower().removesuffix('.exe') in ('node', 'dsh')
+
+
+WINDOWS_WORD = re.compile(r'"([^"]*)"|(\S+)')
+
+
+def windows_split(line):
+    """Split a Windows command line into words, keeping a quoted path or argument together."""
+    return [quoted or bare for quoted, bare in WINDOWS_WORD.findall(line)]
+
+
+def windows_process_rows(text):
+    """Yield `(pid, name, args)` from the JSON that `Get-CimInstance` prints, a list or a single row."""
+    rows = json.loads(text.lstrip('\ufeff') or '[]')
+    for row in [rows] if isinstance(rows, dict) else rows:
+        pid, name, line = row.get('ProcessId'), row.get('Name') or '', row.get('CommandLine') or ''
+        if isinstance(pid, int) and line:
+            yield pid, name, windows_split(line)
+
+
+def windows_processes():
+    """Yield `(pid, name, args)` for every process with a command line, through CIM, which Windows 11 has instead of `wmic`."""
+    listing = ('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; '
+               'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | '
+               'Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress')
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', listing],
+                            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+    if result.returncode != 0:
+        raise RuntimeError('Cannot list processes: ' + (result.stderr.strip() or 'PowerShell failed.'))
+    yield from windows_process_rows(result.stdout)
+
+
+def process_rows(*options, check=False):
+    """Yield `(pid, name, args)` from `ps` on POSIX and from CIM on Windows; `-p <pid>` restricts both."""
+    if os.name != 'nt':
+        yield from ps(*options, check=check)
+        return
+    wanted = int(options[options.index('-p') + 1]) if '-p' in options else None
+    for pid, name, args in windows_processes():
+        if wanted is None or pid == wanted:
+            yield pid, name, args
+
+
 def running(pid, profile):
-    """Return whether `pid` is currently running the DSH service for `profile` (`ps -p` returns nothing once exited)."""
-    return any(found == pid and name in ('node', 'dsh') and serves(args, profile) for found, name, args in ps('-p', str(pid)))
+    """Return whether `pid` is currently running the DSH service for `profile`."""
+    return any(found == pid and service_name(name) and serves(args, profile) for found, name, args in process_rows('-p', str(pid)))
 
 
 def processes(profile):
     """Return PIDs of all running DSH service processes for `profile`, including instances started outside this script and the recorded `service.pid` while still running."""
-    found = [pid for pid, name, args in ps('-ax', check=True) if name in ('node', 'dsh') and serves(args, profile)]
+    found = [pid for pid, name, args in process_rows('-ax', check=True) if service_name(name) and serves(args, profile)]
     try:
         pid = int((control(profile) / 'service.pid').read_text())
     except (OSError, ValueError):
@@ -137,14 +226,19 @@ def stop(args, intentional=True):
     # Write the stop marker before waiting so monitors respect the intentional stop even if graceful shutdown times out.
     if intentional:
         (control(args.profile) / 'manually-stopped').write_text(time.strftime('%Y-%m-%dT%H:%M:%S%z') + '\n')
+    try:
+        group = int((control(args.profile) / 'service.shell.pid').read_text())
+    except (OSError, ValueError):
+        group = None
     for pid in pids:
-        os.kill(pid, signal.SIGINT)
+        interrupt(pid, group)
     deadline = time.monotonic() + args.stop_timeout
     while any(running(pid, args.profile) for pid in pids):
         if time.monotonic() >= deadline:
             raise RuntimeError('Graceful stop timed out; no forced kill was sent. Check status.')
         time.sleep(0.5)
-    (control(args.profile) / 'service.pid').unlink(missing_ok=True)
+    for name in ('service.pid', 'service.shell.pid'):
+        (control(args.profile) / name).unlink(missing_ok=True)
     print('dsh-superagent stopped. Automatic recovery is paused until start/restart.' if intentional else 'dsh-superagent stopped.')
 
 
@@ -156,33 +250,79 @@ def prune_logs(profile):
         path.unlink(missing_ok=True)
 
 
-def start(args):
+def launch_tmux(args):
+    """Start the service in the profile's tmux session, in a new window when the session already exists."""
     session = 'dsh-' + args.profile
+    dsh = shutil.which('dsh')
+    if not dsh or not shutil.which('tmux'):
+        raise RuntimeError('Both dsh and tmux must be on PATH.')
+    exists = subprocess.run(['tmux', 'has-session', '-t', '=' + session],
+                            capture_output=True).returncode == 0
+    if state(args.url) is not None:
+        raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    log = ARTIFACTS / f'dsh-superagent-{args.profile}-{stamp}-{os.getpid()}.log'
+    log.touch()
+    prune_logs(args.profile)
+    # `exec` replaces the shell so the pane PID printed by tmux is the DSH service process itself.
+    command = ('umask 077; exec ' + shlex.join([dsh, '--profile', args.profile, '--no-open'])
+               + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
+    # Reuse an existing tmux session without disturbing other windows.
+    target = ['new-window', '-t', '=' + session + ':'] if exists else ['new-session', '-s', session]
+    pane = subprocess.run(['tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), command],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    if pane.isdigit():
+        (control(args.profile) / 'service.pid').write_text(pane + '\n')
+    print('Log: ' + str(log), flush=True)
+
+
+def launch_windows(args):
+    """Start the service in its own hidden console, so `stop` can send Ctrl+Break to its process group and no window stays open."""
+    dsh = shutil.which('dsh')
+    if not dsh:
+        raise RuntimeError('dsh must be on PATH.')
+    if state(args.url) is not None:
+        raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    log = ARTIFACTS / f'dsh-superagent-{args.profile}-{stamp}-{os.getpid()}.log'
+    log.touch()
+    prune_logs(args.profile)
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    flags = subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP
+    # npm installs `dsh` as a `.cmd`; only the command interpreter runs it, and the group it starts receives Ctrl+Break.
+    if dsh.lower().endswith(('.cmd', '.bat')):
+        command = f'cmd.exe /d /s /c ""{dsh}" --profile {args.profile} --no-open"'
+    else:
+        command = [dsh, '--profile', args.profile, '--no-open']
+    with log.open('ab') as output:
+        service = subprocess.Popen(command, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=output,
+                                   stderr=subprocess.STDOUT, startupinfo=startupinfo, creationflags=flags)
+    # The group id is the interpreter's; the Node service's own pid is discovered below, once it appears.
+    (control(args.profile) / 'service.shell.pid').write_text(f'{service.pid}\n')
+    print('Log: ' + str(log), flush=True)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        found = processes(args.profile)
+        if found:
+            (control(args.profile) / 'service.pid').write_text(f'{found[0]}\n')
+            return
+        if service.poll() is not None:
+            raise RuntimeError('The service exited during startup; inspect the log.')
+        time.sleep(0.2)
+    raise RuntimeError('The service did not appear within 10 seconds; inspect the log.')
+
+
+def start(args):
     pids = processes(args.profile)
     if len(pids) > 1:
         raise RuntimeError('Multiple dsh-superagent processes found; refusing to start another.')
     if not pids:
-        dsh = shutil.which('dsh')
-        if not dsh or not shutil.which('tmux'):
-            raise RuntimeError('Both dsh and tmux must be on PATH.')
-        exists = subprocess.run(['tmux', 'has-session', '-t', '=' + session],
-                                capture_output=True).returncode == 0
-        if state(args.url) is not None:
-            raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
-        stamp = time.strftime('%Y%m%d-%H%M%S')
-        log = ARTIFACTS / f'dsh-superagent-{args.profile}-{stamp}-{os.getpid()}.log'
-        log.touch()
-        prune_logs(args.profile)
-        # `exec` replaces the shell so the pane PID printed by tmux is the DSH service process itself.
-        command = ('umask 077; exec ' + shlex.join([dsh, '--profile', args.profile, '--no-open'])
-                   + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
-        # Reuse an existing tmux session without disturbing other windows.
-        target = ['new-window', '-t', '=' + session + ':'] if exists else ['new-session', '-s', session]
-        pane = subprocess.run(['tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), command],
-                              check=True, capture_output=True, text=True).stdout.strip()
-        if pane.isdigit():
-            (control(args.profile) / 'service.pid').write_text(pane + '\n')
-        print('Log: ' + str(log), flush=True)
+        if os.name == 'nt':
+            launch_windows(args)
+        else:
+            launch_tmux(args)
     else:
         (control(args.profile) / 'service.pid').write_text(f'{pids[0]}\n')
         print(f'dsh-superagent already running (PID {pids[0]}); no duplicate started.', flush=True)
@@ -223,12 +363,9 @@ def main():
         parser.error('--timeout and --stop-timeout must be positive')
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', args.profile):
         parser.error('--profile must be a DSH profile name')
-    os.umask(0o077)
-    with (control(args.profile) / 'operation.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('Another dsh-superagent control operation is in progress.') from None
+    if os.name != 'nt':
+        os.umask(0o077)
+    with locked(args.profile):
         if args.respect_stop and args.action in ('start', 'restart') and stopped(args.profile):
             print('Intentional stop is active; automatic recovery skipped.')
             return 0

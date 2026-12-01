@@ -21,13 +21,21 @@ export const workerGitConfig = (stateDir: string): string => join(stateDir, 'wor
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
 const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
 export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
+/** Options for writing the worker environment; the platform is injectable so the Windows shims can be checked on any host. */
+export interface EnvironmentOptions { platform?: NodeJS.Platform }
+/** A worker command shim: the file `worker-bin` holds and the shell body under its marker line. */
+export interface WorkerShim { file: string; body: string }
 
-export function sameDirectory(a: string, b: string): boolean {
+export function sameDirectory(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
   const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
-  return real(a) === real(b)
+  // PATH entries may end in a separator; compare the directories themselves. Windows also ignores case.
+  const trim = (path: string): string => path.replace(/[\\/]+$/, '')
+  const left = trim(real(a)), right = trim(real(b))
+  return platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
 }
-export function withoutDirectory(path: string, dir: string): string {
-  return path.split(delimiter).filter(entry => !sameDirectory(entry, dir)).join(delimiter)
+export function withoutDirectory(path: string, dir: string, platform: NodeJS.Platform = process.platform): string {
+  const separator = platform === 'win32' ? ';' : delimiter
+  return path.split(separator).filter(entry => !sameDirectory(entry, dir, platform)).join(separator)
 }
 
 /**
@@ -61,7 +69,8 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
 async function written(file: string): Promise<boolean> {
   if (!(await lstat(file)).isFile()) return false
   const head = (await readFile(file, 'utf8')).split('\n', 2)
-  return [MARKER, ...LEGACY_MARKERS].some(marker => head.includes(marker))
+  // A Windows batch shim carries the marker after `::`, so a line may both hold it and be a comment for its shell.
+  return [MARKER, ...LEGACY_MARKERS].some(marker => head.some(line => line.includes(marker)))
 }
 async function own(file: string, text: string, mode = 0o644): Promise<void> {
   let foreign = false
@@ -72,36 +81,70 @@ async function own(file: string, text: string, mode = 0o644): Promise<void> {
   await rename(temporary, file)
 }
 
+/** POSIX lines that remove the shim directory from PATH before exec, so a wrapper script resolving `gh` by name reaches the real binary. */
+const posixWithoutShims = (dir: string): string => [
+  `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
+  'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
+  'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
+].join('\n')
+const posixRun = (dir: string, program: string): string => `${posixWithoutShims(dir)}\nexec ${shellQuote(program)} "$@"`
+const posixFail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
+/**
+ * Batch lines that remove the shim directory from PATH, so a wrapper CLI calling `gh` by name reaches the real binary.
+ * `%~dp0` is the shim directory, `%%~fE` normalizes each PATH entry, and `call set` lets the loop append to `REST`.
+ */
+const WINDOWS_WITHOUT_SHIM: readonly string[] = [
+  'setlocal EnableExtensions',
+  'set "SELF=%~dp0"',
+  'if "%SELF:~-1%"=="\\" set "SELF=%SELF:~0,-1%"',
+  'set "REST="',
+  'for %%E in ("%PATH:;=" "%") do if /I not "%%~fE"=="%SELF%" call set "REST=%%REST%%;%%~E"',
+  'if defined REST (set "PATH=%REST:~1%") else (set "PATH=")',
+]
+const windowsRun = (program: string): string => [...WINDOWS_WITHOUT_SHIM, `"${program}" %*`, 'exit /b %ERRORLEVEL%'].join('\r\n')
+const windowsFail = (message: string): string => `echo ${message} 1>&2\r\nexit /b 1`
+
+/**
+ * The command shims `worker-bin` holds: `gh`, `lark-cli`, and each blocked command that workers do not need.
+ * POSIX hosts run them as `sh` scripts; Windows hosts run them as batch files, which PowerShell and `cmd` resolve by name.
+ */
+export function workerShims(dir: string, github: { cli: string; login: string }, feishu: { cli: string } | undefined,
+  blockedCommands: readonly string[], platform: NodeJS.Platform = process.platform): WorkerShim[] {
+  const suffix = platform === 'win32' ? '.cmd' : ''
+  const run = (program: string): string => platform === 'win32' ? windowsRun(program) : posixRun(dir, program)
+  const fail = (message: string): string => platform === 'win32' ? windowsFail(message) : posixFail(message)
+  const shims: WorkerShim[] = [
+    { file: `gh${suffix}`, body: run(github.cli) },
+    { file: `lark-cli${suffix}`, body: feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.') },
+  ]
+  for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
+    shims.push({ file: `${name}${suffix}`, body: fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`) })
+  }
+  return shims
+}
+
 /**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  * Each shim strips the shim directory from PATH before exec so wrapper scripts resolving `gh` or `lark-cli` by name reach the real binary.
  */
-export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[]): Promise<void> {
+export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[],
+  options: EnvironmentOptions = {}): Promise<void> {
   const { stateDir, repository, github, feishu } = deployment
+  const platform = options.platform ?? process.platform
   const dir = workerBin(stateDir)
   await mkdir(dir, { recursive: true })
   const before = await readdir(dir)
   for (const name of before) { const file = join(dir, name); if (!await written(file)) throw new SetupError('foreignFile', { file }) }
   // Workers may be running concurrently: write each shim to a temp file and atomically rename it so no command ever resolves past the shim directory.
   const kept = new Set<string>()
-  const shim = async (name: string, body: string): Promise<void> => {
-    const temporary = join(dir, `.${name}.${process.pid}.tmp`)
-    await writeFile(temporary, `#!/bin/sh\n${MARKER}\n${body}\n`, { mode: 0o755 })
-    await rename(temporary, join(dir, name))
-    kept.add(name)
+  const shim = async ({ file, body }: WorkerShim): Promise<void> => {
+    const temporary = join(dir, `.${file}.${process.pid}.tmp`)
+    const text = platform === 'win32' ? `@echo off\r\n:: ${MARKER}\r\n${body}\r\n` : `#!/bin/sh\n${MARKER}\n${body}\n`
+    await writeFile(temporary, text, { mode: platform === 'win32' ? 0o644 : 0o755 })
+    await rename(temporary, join(dir, file))
+    kept.add(file)
   }
-  const withoutShims = [
-    `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
-    'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
-    'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
-  ].join('\n')
-  const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
-  const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', run(github.cli))
-  await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
-  for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
-    await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
-  }
+  for (const entry of workerShims(dir, github, feishu, blockedCommands, platform)) await shim(entry)
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
   await own(workerGitConfig(stateDir), [
     MARKER,

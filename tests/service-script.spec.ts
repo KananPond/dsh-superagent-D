@@ -1,5 +1,5 @@
 /** Tests for scripts/dsh-superagent using a temporary checkout path with spaces and stubbed ps, tmux, and dsh binaries. */
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync }
   from 'node:fs'
 import { createServer, type Server } from 'node:http'
@@ -66,6 +66,30 @@ async function answering(state: unknown = READY, always = false): Promise<string
 const status = async (profile: string, url = 'http://127.0.0.1:9') =>
   JSON.parse((await run('status', '--profile', profile, '--url', url)).stdout) as { pids: number[]; manually_stopped: boolean }
 
+it('reads Windows process rows and command lines, which this POSIX host cannot run itself', () => {
+  const rows = [
+    { ProcessId: 7, Name: 'node.exe', CommandLine: '"C:\\Program Files\\node.exe" "C:\\app\\dsh.js" --profile superagent --no-open' },
+    { ProcessId: 8, Name: 'cmd.exe', CommandLine: 'cmd.exe /d /s /c "dsh --profile superagent"' },
+  ]
+  const output = execFileSync('python3', ['-c', [
+    'import importlib.machinery, importlib.util, json',
+    `loader = importlib.machinery.SourceFileLoader("dsh_superagent", ${JSON.stringify(join(root, 'scripts', 'dsh-superagent'))})`,
+    'spec = importlib.util.spec_from_loader("dsh_superagent", loader)',
+    'module = importlib.util.module_from_spec(spec)',
+    'loader.exec_module(module)',
+    `rows = ${JSON.stringify(rows)}`,
+    'print(json.dumps({'
+      + '"rows": [[pid, name, args] for pid, name, args in module.windows_process_rows(json.dumps(rows))],'
+      + '"plugin": module.serves(module.windows_split("node.exe dsh.js plugin --profile superagent add x"), "superagent"),'
+      + '"names": [module.service_name("node.exe"), module.service_name("cmd.exe"), module.service_name("dsh")]}))',
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual({
+    rows: [[7, 'node.exe', ['C:\\Program Files\\node.exe', 'C:\\app\\dsh.js', '--profile', 'superagent', '--no-open']],
+      [8, 'cmd.exe', ['cmd.exe', '/d', '/s', '/c', 'dsh --profile superagent']]],
+    plugin: false,
+    names: [true, false, true],
+  })
+})
 it('refuses to stop when two processes serve the profile, before it writes the stop marker', async () => {
   processes(service(sleeper()), `${sleeper()} node node /opt/dsh --profile=superagent`)
   expect(await run('stop')).toMatchObject({ code: 1, stderr: expect.stringContaining('Multiple dsh-superagent processes found') })

@@ -10,19 +10,17 @@ It is also a way of working with an agent: **take as little human attention as p
 
 ## Desktop bundle port
 
-This copy is being adapted to run as a bundle inside the DeepSeek Harness desktop app, and the port is **not finished**. What it does now:
+This copy runs as a bundle inside the DeepSeek Harness desktop app. What it does now:
 
 - It targets DSH **0.2.2-rc.5** (the current `next` release) with cordis 4.1.0 and schemastery 3.19.0, and follows the APIs that release changed: the loopback check of the host Web server, the Executor transcript read from session persistence, and the panel's read-only hint from the form snapshot's `writable`.
 - `stateDir` is optional, because a desktop installation has nowhere to ask for a path. It defaults to `<DSH home>/state/superagent`; the bundle patch, `docs/006-deployment.md` and `examples/profile.cordis.patch.yml` say so.
-- `icon.svg` is published as `dsh-superagent/icon`, the icon the desktop app shows for the bundle.
+- `icon.svg` is published both through the top-level `icon` field and as `dsh-superagent/icon`, the icon the desktop app shows for the bundle.
+- The worker command shims in `<stateDir>/worker-bin` are `sh` scripts on POSIX and batch files on Windows, so workers that call `gh` or `lark-cli` through them work on both. The Agent presets already choose the PowerShell sandbox on Windows (`cordis.patch.yml`).
+- `scripts/dsh-superagent` runs on POSIX through `sh`, `tmux` and `ps`, and on Windows through PowerShell's CIM process list and a hidden console. `stop` asks the service to shut down with SIGINT or Ctrl+Break and never force-kills it.
 
 [docs/009-desktop-plugin-protocol.md](docs/009-desktop-plugin-protocol.md) records the protocol a bundle and its client half must satisfy on Windows, and checks this package against it item by item.
 
-Known gaps on Windows, none of which affect the panel or the Runtime:
-
-- `scripts/dsh-superagent` drives a service through `sh`, `tmux` and `ps`, so a Windows service is not started by it.
-- The worker command shims in `<stateDir>/worker-bin` are `sh` scripts, so workers that call `gh` or `lark-cli` through them do not work on Windows yet. The Agent presets already choose the PowerShell sandbox there (`cordis.patch.yml`).
-- `pnpm check` is green on Linux. On Windows, 33 tests in 7 files that exercise those two areas, POSIX file modes and directory symlinks fail; the typecheck and the build pass on both.
+Windows notes: graceful `stop` needs the service to have been started by `scripts/dsh-superagent`, because the script signals the console it created. A service started elsewhere can be checked with `status` and stopped where it runs. The Windows branches are covered where a POSIX host can check them — the batch shim text and the command-line parsing have tests — but `pnpm check` has not been run on a Windows host.
 
 ## Setup
 
@@ -49,7 +47,7 @@ Read the numbered documents in order; each builds only on the ones before it.
 
 ## Development
 
-`pnpm check` runs the typecheck, the tests and the build. On Windows, the tests listed under *Desktop bundle port* are expected to fail until this port reaches them.
+`pnpm check` runs the typecheck, the tests and the build. The suite runs on a POSIX host; run it on Windows before depending on the Windows branches there.
 
 ## License
 

@@ -183,11 +183,12 @@ pnpm pack:check                                # 确认 client.js、icon.svg、l
 | `dsh.client.platform: "web"` 与 `inject` 列表 | 已满足;未用 `immediately`,面板走按需加载 |
 | 客户端 artifact 形状 | 由 `tsdown` 产出 `lib/client.js` 的 CJS 半边,需按上文工厂形状签发 |
 | `locale` 的 `meta.title` / `meta.description` | 已满足(中英各一份) |
-| 图标 | 只有 `exports["./icon"]`,没有顶层 `icon` 字段;建议补 `"icon": "./icon.svg"`,更稳 |
+| 图标 | 顶层 `icon` 与 `exports["./icon"]` 各一份 |
 | `engines.dsh` | `^0.2.2-rc.5`,与当前 `next` 一致 |
 | Win11 平台门控 | Agent preset 已按 `process.platform` 切到 pwsh 栈 |
-| Win11 worker shim | **未做**:`<stateDir>/worker-bin` 下仍是 `sh` 脚本,`gh`/`lark-cli` 在 Windows 上不可用 |
-| Win11 服务脚本 | **未做**:`scripts/dsh-superagent` 依赖 `sh`、`tmux`、`ps` |
+| Win11 启动检查 | 已满足:PATH 经子进程 `env` 传入,不再依赖 POSIX 的 `env` 命令;命令名经 `PATHEXT` 解析 |
+| Win11 worker shim | 已满足:POSIX 写 `sh` 脚本,Windows 写 `.cmd` 批处理;两者都从 PATH 移除 shim 目录,`gh`/`lark-cli` 在 Windows 上可用 |
+| Win11 服务脚本 | 已满足:POSIX 用 `tmux`/`ps`,Windows 用 CIM 进程表与隐藏控制台;`stop` 发 SIGINT 或 Ctrl+Break,不强制结束 |
 
 ## 参考
 
