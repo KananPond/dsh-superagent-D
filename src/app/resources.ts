@@ -1,5 +1,6 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { readGithub } from '../sources/github-read.ts'
@@ -111,8 +112,24 @@ async function sourcePage(read: Read, source: string, fetch: () => Promise<unkno
 const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
-async function transcript(host: ResourceHost, ticketId: string) {
-  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+/** The Executor Session's durable events, read from persistence so a finished ticket's transcript stays readable. */
+async function transcript(host: ResourceHost, ticketId: string): Promise<readonly SessionEvent[]> {
+  const sessionId = workerSessionId(ticketId) as SessionId
+  const handle = await host.context.sessionPersistence.open(sessionId, 'read').catch((error: unknown) => {
+    if (error instanceof SessionPersistenceNotFoundError) return undefined
+    throw error
+  })
+  if (!handle) return []
+  await using owned = handle
+  await host.context.sessionPersistence.flush()
+  const events: SessionEvent[] = []
+  for (let offset = 0; ; ) {
+    const page = await owned.read(offset, 512)
+    if (!page.events.length) break
+    events.push(...page.events)
+    offset += page.events.length
+  }
+  return events
 }
 
 const ROUTES: readonly Route[] = [
